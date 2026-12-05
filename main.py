@@ -1,4 +1,3 @@
-import os
 import time
 import json
 import asyncio
@@ -11,6 +10,24 @@ from astrbot.api import logger, AstrBotConfig
 from .device_auth import get_device_code, poll_access_token
 
 
+DEFAULT_COPILOT_API_BASE = "https://api.githubcopilot.com"
+COPILOT_API_VERSION = "2026-08-01"
+COPILOT_TOKEN_API_VERSION = "2025-04-01"
+EDITOR_VERSION = "vscode/1.113.0"
+EDITOR_PLUGIN_VERSION = "copilot-chat/0.41.2"
+USER_AGENT = "GitHubCopilotChat/0.41.2"
+
+SUPPORTED_EMBEDDING_MODELS = (
+    "text-embedding-3-small",
+    "text-embedding-3-small-inference",
+    "text-embedding-ada-002",
+)
+DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
+DEFAULT_DECISION_MODEL = "gpt-6-luna-decisions"
+DEFAULT_SYSTEMONE_MODEL = "microsoft-decision-1-1"
+DEFAULT_RESPONSES_MODEL = "gpt-5.4-nano"
+
+
 class CopilotLocalServer:
     def __init__(self, plugin, host: str, port: int, api_key: str):
         self.plugin = plugin
@@ -21,6 +38,12 @@ class CopilotLocalServer:
             client_max_size=1024**2 * 100
         )  # 100MB limit for image uploads
         self.app.router.add_post("/v1/chat/completions", self.handle_chat)
+        self.app.router.add_post("/v1/responses", self.handle_responses)
+        self.app.router.add_post("/responses", self.handle_responses)
+        self.app.router.add_post("/v1/decisions", self.handle_decisions)
+        self.app.router.add_post("/decisions", self.handle_decisions)
+        self.app.router.add_post("/v1/systemone", self.handle_systemone)
+        self.app.router.add_post("/systemone", self.handle_systemone)
         self.app.router.add_get("/v1/models", self.handle_models)
         self.app.router.add_post("/v1/embeddings", self.handle_embeddings)
         self.runner = None
@@ -38,216 +61,360 @@ class CopilotLocalServer:
         if self.runner:
             await self.runner.cleanup()
 
-    async def handle_models(self, request):
-        try:
-            token = await self.plugin.get_session_token()
-        except Exception as e:
-            logger.error(f"Failed to acquire Copilot internal token: {e}")
-            return web.json_response(
-                {"error": f"Failed to acquire Copilot internal token: {e}"}, status=401
-            )
-
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Editor-Version": "vscode/1.107.0",
-            "Editor-Plugin-Version": "copilot-chat/0.35.0",
-            "OpenAI-Organization": "github-copilot",
-            "OpenAI-Intent": "conversation-panel",
-            "Content-Type": "application/json",
-        }
-
-        async with self.plugin.session.get(
-            "https://api.githubcopilot.com/models",
-            headers=headers,
-        ) as copilot_resp:
-                if copilot_resp.status != 200:
-                    err_text = await copilot_resp.text()
-                    logger.error(
-                        f"Github Copilot /models error: HTTP {copilot_resp.status} - {err_text}"
-                    )
-                    return web.json_response(
-                        {"error": f"HTTP {copilot_resp.status}: {err_text}"},
-                        status=copilot_resp.status,
-                    )
-                data = await copilot_resp.json()
-
-                # Format to OpenAI standard if necessary
-                if "data" in data:
-                    for model in data["data"]:
-                        model.setdefault("object", "model")
-                        model.setdefault("created", 1700000000)
-                        model.setdefault("owned_by", "github-copilot")
-                else:
-                    # fallback just in case
-                    data["object"] = "list"
-                    data.setdefault("data", [])
-
-                return web.json_response(data)
-
-    async def _prepare_chat_headers(self):
-        try:
-            token = await self.plugin.get_session_token()
-        except Exception as e:
-            logger.error(f"Failed to acquire Copilot internal token: {e}")
-            return None, web.json_response({"error": f"Failed to acquire Copilot internal token: {e}"}, status=401)
-
-        return {
-            "Authorization": f"Bearer {token}",
-            "Editor-Version": "vscode/1.85.0",
-            "Editor-Plugin-Version": "copilot-chat/0.35.0",
-            "OpenAI-Organization": "github-copilot",
-            "OpenAI-Intent": "conversation-panel",
-            "Content-Type": "application/json",
-        }, None
-
-    async def _proxy_chat_request(self, headers, payload, is_stream, request):
-        if is_stream:
-            resp = web.StreamResponse(status=200, reason="OK", headers={"Content-Type": "text/event-stream"})
-            await resp.prepare(request)
-            async with self.plugin.session.post(
-                "https://api.githubcopilot.com/chat/completions",
-                headers=headers,
-                json=payload,
-            ) as copilot_resp:
-                if copilot_resp.status != 200:
-                    err_text = await copilot_resp.text()
-                    logger.error(
-                        f"Github Copilot /chat/completions (stream) error: HTTP {copilot_resp.status} - {err_text}"
-                    )
-                    await resp.write(f"data: {json.dumps({'error': f'Github Copilot HTTP {copilot_resp.status}: {err_text}'})}\n\n".encode("utf-8"))
-                    await resp.write(b"data: [DONE]\n\n")
-                    return resp
-
-                async for line in copilot_resp.content:
-                    await resp.write(line)
-            return resp
-        else:
-            async with self.plugin.session.post(
-                "https://api.githubcopilot.com/chat/completions",
-                headers=headers,
-                json=payload,
-            ) as copilot_resp:
-                if copilot_resp.status != 200:
-                    err_text = await copilot_resp.text()
-                    logger.error(
-                        f"Github Copilot /chat/completions error: HTTP {copilot_resp.status} - {err_text}"
-                    )
-                    return web.json_response(
-                        {"error": f"HTTP {copilot_resp.status}: {err_text}"},
-                        status=copilot_resp.status,
-                    )
-                return web.json_response(await copilot_resp.json())
-
-    async def handle_chat(self, request):
+    def _check_auth(self, request):
         auth = request.headers.get("Authorization", "")
         if self.api_key and auth != f"Bearer {self.api_key}":
             return web.json_response({"error": "Unauthorized proxy access"}, status=401)
+        return None
 
+    async def _parse_json_body(self, request, endpoint_name: str):
         try:
             req_data = await request.json()
         except Exception as e:
-            logger.error(f"Invalid JSON payload in handle_chat: {e}")
-            return web.json_response({"error": "Invalid JSON payload"}, status=400)
+            logger.error(f"Invalid JSON payload in {endpoint_name}: {e}")
+            return None, web.json_response({"error": "Invalid JSON payload"}, status=400)
+        if not isinstance(req_data, dict):
+            return None, web.json_response(
+                {"error": "JSON payload must be an object"}, status=400
+            )
+        return req_data, None
 
-        headers, err_resp = await self._prepare_chat_headers()
+    async def _prepare_copilot_headers(self):
+        try:
+            token = await self.plugin.get_session_token()
+        except Exception as e:
+            logger.error(f"Failed to acquire Copilot internal token: {e}")
+            return None, web.json_response(
+                {"error": f"Failed to acquire Copilot internal token: {e}"}, status=401
+            )
+
+        return {
+            "Authorization": f"Bearer {token}",
+            "User-Agent": USER_AGENT,
+            "Editor-Version": EDITOR_VERSION,
+            "Editor-Plugin-Version": EDITOR_PLUGIN_VERSION,
+            "Copilot-Integration-Id": "vscode-chat",
+            "X-GitHub-Api-Version": COPILOT_API_VERSION,
+            "OpenAI-Organization": "github-copilot",
+            "OpenAI-Intent": "conversation-panel",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }, None
+
+    def _format_upstream_error(
+        self, status: int, err_text: str, log_label: str, already_logged: bool = False
+    ):
+        if not already_logged:
+            logger.error(f"Github Copilot {log_label} error: HTTP {status} - {err_text}")
+        try:
+            err_json = json.loads(err_text)
+            if isinstance(err_json, dict):
+                return web.json_response(err_json, status=status)
+        except Exception:
+            pass
+        if len(err_text) > 500:
+            err_text = err_text[:500] + "... [truncated]"
+        return web.json_response(
+            {"error": f"HTTP {status}: {err_text}"},
+            status=status,
+        )
+
+    async def handle_models(self, request):
+        headers, err_resp = await self._prepare_copilot_headers()
         if err_resp:
             return err_resp
 
-        model = req_data.get("model", "gpt-4")
-        if model == "github_copilot":
-            model = "gpt-4"
-
-        payload = {
-            "model": model,
-            "messages": req_data.get("messages", []),
-            "stream": req_data.get("stream", False),
-            "temperature": req_data.get("temperature", 0.5),
-        }
-
-        if "tools" in req_data: payload["tools"] = req_data["tools"]
-        if "tool_choice" in req_data: payload["tool_choice"] = req_data["tool_choice"]
-
-        return await self._proxy_chat_request(headers, payload, payload["stream"], request)
-
-    async def handle_embeddings(self, request):
-        try:
-            auth = request.headers.get("Authorization", "")
-            if self.api_key and auth != f"Bearer {self.api_key}":
-                return web.json_response(
-                    {"error": "Unauthorized proxy access"}, status=401
+        async with self.plugin.session.get(
+            f"{self.plugin.get_api_base()}/models",
+            headers=headers,
+        ) as copilot_resp:
+            if copilot_resp.status != 200:
+                err_text = await copilot_resp.text()
+                return self._format_upstream_error(
+                    copilot_resp.status, err_text, "/models"
                 )
+            data = await copilot_resp.json()
 
-            try:
-                req_data = await request.json()
-            except Exception as e:
-                logger.error(f"Invalid JSON payload in handle_embeddings: {e}")
-                return web.json_response({"error": "Invalid JSON payload"}, status=400)
-
-            try:
-                ghu_token = self.plugin.config.get("ghu_token", "")
-                if not ghu_token:
-                    raise ValueError("No GitHub token configured")
-            except Exception as e:
-                return web.json_response(
-                    {"error": f"Failed to acquire GitHub token: {e}"}, status=401
-                )
-
-            headers = {
-                "Authorization": f"Bearer {ghu_token}",
-                "User-Agent": "GitHubCopilotChat/0.41.2",
-                "x-client-application": "vscode/1.113.0",
-                "x-client-source": "copilot-chat/0.41.2",
-                "x-github-api-version": "2025-05-01",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            }
-
-            # Adapt payload from OpenAI format to internal exact payload format
-            input_data = req_data.get("input", "")
-            # GitHub expects an array for 'inputs'
-            if isinstance(input_data, str):
-                inputs_list = [input_data]
+            # Format to OpenAI standard if necessary
+            if "data" in data:
+                for model in data["data"]:
+                    model.setdefault("object", "model")
+                    model.setdefault("created", 1700000000)
+                    model.setdefault("owned_by", "github-copilot")
             else:
-                inputs_list = input_data
+                data["object"] = "list"
+                data.setdefault("data", [])
 
-            target_model = req_data.get("model", "text-embedding-3-small-512")
-            # 兼容处理: 如果传来的是不支持的模型名, fallback
-            safe_models = [
-                "text-embedding-ada-002",
-                "text-embedding-3-small",
-                "text-embedding-3-large",
-                "text-embedding-3-small-512",
-            ]
-            if target_model not in safe_models:
-                target_model = "text-embedding-3-small-512"
+            return web.json_response(data)
 
-            payload = {
-                "inputs": inputs_list,
-                "input_type": "document",
-                "embedding_model": target_model,
-            }
-
+    async def _proxy_json_or_stream(
+        self,
+        url: str,
+        headers: dict,
+        payload: dict,
+        is_stream: bool,
+        request,
+        log_label: str,
+    ):
+        if is_stream:
+            stream_headers = dict(headers)
+            stream_headers["Accept"] = "text/event-stream"
             async with self.plugin.session.post(
-                "https://api.github.com/embeddings",
-                headers=headers,
+                url,
+                headers=stream_headers,
                 json=payload,
             ) as copilot_resp:
                 if copilot_resp.status != 200:
                     err_text = await copilot_resp.text()
                     logger.error(
-                        f"Github Copilot /embeddings error: HTTP {copilot_resp.status} - {err_text}"
+                        f"Github Copilot {log_label} (stream) error: HTTP {copilot_resp.status} - {err_text}"
                     )
-                    # defensive check: limit err text returned if it's giant html
-                    if len(err_text) > 500:
-                        err_text = err_text[:500] + "... [truncated]"
-                    return web.json_response(
-                        {"error": f"HTTP {copilot_resp.status}: {err_text}"},
-                        status=copilot_resp.status,
+                    return self._format_upstream_error(
+                        copilot_resp.status,
+                        err_text,
+                        log_label,
+                        already_logged=True,
+                    )
+
+                resp = web.StreamResponse(
+                    status=200,
+                    reason="OK",
+                    headers={"Content-Type": "text/event-stream"},
+                )
+                await resp.prepare(request)
+                async for chunk in copilot_resp.content.iter_any():
+                    if chunk:
+                        await resp.write(chunk)
+                return resp
+        else:
+            return await self._proxy_json_post(url, headers, payload, log_label)
+
+    async def _proxy_json_post(
+        self, url: str, headers: dict, payload: dict, log_label: str
+    ):
+        async with self.plugin.session.post(
+            url,
+            headers=headers,
+            json=payload,
+        ) as copilot_resp:
+            if copilot_resp.status != 200:
+                err_text = await copilot_resp.text()
+                return self._format_upstream_error(
+                    copilot_resp.status, err_text, log_label
+                )
+
+            try:
+                data = await copilot_resp.json()
+            except Exception:
+                err_text = await copilot_resp.text()
+                if len(err_text) > 500:
+                    err_text = err_text[:500] + "... [truncated]"
+                return web.json_response(
+                    {
+                        "error": f"Failed to parse JSON response. HTTP {copilot_resp.status}. Content: {err_text}"
+                    },
+                    status=502,
+                )
+            return web.json_response(data)
+
+    async def handle_chat(self, request):
+        if err_resp := self._check_auth(request):
+            return err_resp
+
+        req_data, err_resp = await self._parse_json_body(request, "handle_chat")
+        if err_resp:
+            return err_resp
+
+        headers, err_resp = await self._prepare_copilot_headers()
+        if err_resp:
+            return err_resp
+
+        payload = dict(req_data)
+        model = payload.get("model") or "gpt-4"
+        if model == "github_copilot":
+            model = "gpt-4"
+        payload["model"] = model
+        payload.setdefault("messages", [])
+        payload.setdefault("stream", False)
+
+        return await self._proxy_json_or_stream(
+            f"{self.plugin.get_api_base()}/chat/completions",
+            headers,
+            payload,
+            bool(payload["stream"]),
+            request,
+            "/chat/completions",
+        )
+
+    async def handle_responses(self, request):
+        if err_resp := self._check_auth(request):
+            return err_resp
+
+        req_data, err_resp = await self._parse_json_body(request, "handle_responses")
+        if err_resp:
+            return err_resp
+
+        headers, err_resp = await self._prepare_copilot_headers()
+        if err_resp:
+            return err_resp
+
+        payload = dict(req_data)
+        model = payload.get("model") or DEFAULT_RESPONSES_MODEL
+        if model == "github_copilot":
+            model = DEFAULT_RESPONSES_MODEL
+        payload["model"] = model
+
+        return await self._proxy_json_or_stream(
+            f"{self.plugin.get_api_base()}/responses",
+            headers,
+            payload,
+            bool(payload.get("stream", False)),
+            request,
+            "/responses",
+        )
+
+    async def handle_decisions(self, request):
+        try:
+            if err_resp := self._check_auth(request):
+                return err_resp
+
+            req_data, err_resp = await self._parse_json_body(
+                request, "handle_decisions"
+            )
+            if err_resp:
+                return err_resp
+
+            headers, err_resp = await self._prepare_copilot_headers()
+            if err_resp:
+                return err_resp
+
+            payload = dict(req_data)
+            model = payload.get("model") or DEFAULT_DECISION_MODEL
+            if model == "github_copilot":
+                model = DEFAULT_DECISION_MODEL
+            payload["model"] = model
+
+            # If caller targets microsoft-decision-1-1 via /v1/decisions, route to /v1/systemone
+            if model == DEFAULT_SYSTEMONE_MODEL:
+                return await self._proxy_json_post(
+                    f"{self.plugin.get_api_base()}/v1/systemone",
+                    headers,
+                    payload,
+                    "/v1/systemone",
+                )
+
+            # Convenience fallback: allow OpenAI-style `messages` if `input` is omitted
+            if "input" not in payload and "messages" in payload:
+                payload["input"] = payload.pop("messages")
+
+            return await self._proxy_json_post(
+                f"{self.plugin.get_api_base()}/v1/decisions",
+                headers,
+                payload,
+                "/v1/decisions",
+            )
+        except Exception as e:
+            logger.error(f"Error handling decisions request: {e}", exc_info=True)
+            return web.json_response(
+                {"error": f"Internal server error: {e}"}, status=500
+            )
+
+    async def handle_systemone(self, request):
+        try:
+            if err_resp := self._check_auth(request):
+                return err_resp
+
+            req_data, err_resp = await self._parse_json_body(
+                request, "handle_systemone"
+            )
+            if err_resp:
+                return err_resp
+
+            headers, err_resp = await self._prepare_copilot_headers()
+            if err_resp:
+                return err_resp
+
+            payload = dict(req_data)
+            model = payload.get("model") or DEFAULT_SYSTEMONE_MODEL
+            if model == "github_copilot":
+                model = DEFAULT_SYSTEMONE_MODEL
+            payload["model"] = model
+
+            return await self._proxy_json_post(
+                f"{self.plugin.get_api_base()}/v1/systemone",
+                headers,
+                payload,
+                "/v1/systemone",
+            )
+        except Exception as e:
+            logger.error(f"Error handling systemone request: {e}", exc_info=True)
+            return web.json_response(
+                {"error": f"Internal server error: {e}"}, status=500
+            )
+
+    async def handle_embeddings(self, request):
+        try:
+            if err_resp := self._check_auth(request):
+                return err_resp
+
+            req_data, err_resp = await self._parse_json_body(
+                request, "handle_embeddings"
+            )
+            if err_resp:
+                return err_resp
+
+            headers, err_resp = await self._prepare_copilot_headers()
+            if err_resp:
+                return err_resp
+
+            input_data = req_data.get("input")
+            if input_data is None:
+                return web.json_response(
+                    {"error": "Missing required parameter: 'input'"}, status=400
+                )
+            inputs_list = [input_data] if isinstance(input_data, str) else input_data
+
+            requested_model = req_data.get("model") or DEFAULT_EMBEDDING_MODEL
+            dimensions = req_data.get("dimensions")
+
+            # 向下兼容旧版配置 text-embedding-3-small-512，自动映射至 CAPI 支持的模型与 512 维度
+            if requested_model == "text-embedding-3-small-512":
+                target_model = DEFAULT_EMBEDDING_MODEL
+                if dimensions is None:
+                    dimensions = 512
+            elif requested_model not in SUPPORTED_EMBEDDING_MODELS:
+                logger.warning(
+                    f"Unsupported embedding model '{requested_model}', fallback to '{DEFAULT_EMBEDDING_MODEL}'"
+                )
+                target_model = DEFAULT_EMBEDDING_MODEL
+            else:
+                target_model = requested_model
+
+            payload = {
+                "input": inputs_list,
+                "model": target_model,
+            }
+            if dimensions is not None and target_model != "text-embedding-ada-002":
+                payload["dimensions"] = dimensions
+            if "encoding_format" in req_data:
+                payload["encoding_format"] = req_data["encoding_format"]
+            if "user" in req_data:
+                payload["user"] = req_data["user"]
+
+            async with self.plugin.session.post(
+                f"{self.plugin.get_api_base()}/embeddings",
+                headers=headers,
+                json=payload,
+            ) as copilot_resp:
+                if copilot_resp.status != 200:
+                    err_text = await copilot_resp.text()
+                    return self._format_upstream_error(
+                        copilot_resp.status, err_text, "/embeddings"
                     )
 
                 try:
                     data = await copilot_resp.json()
-                except Exception as e:
+                except Exception:
                     err_text = await copilot_resp.text()
                     if len(err_text) > 500:
                         err_text = err_text[:500] + "... [truncated]"
@@ -258,14 +425,23 @@ class CopilotLocalServer:
                         status=502,
                     )
 
-            # Convert response shape from GitHub format to OpenAI standard expected Format
-            # github returns: {"embeddings": [{"embedding": [...], "index": 0}]}
-            # openai expects: {"object": "list", "data": [{"object": "embedding", "embedding": [...], "index": 0}]}
-            resp_payload = {"object": "list", "data": [], "model": target_model}
+            # Normalize Copilot CAPI response to strict OpenAI /v1/embeddings format
+            resp_payload = {
+                "object": data.get("object") or "list",
+                "data": [],
+                "model": data.get("model") or target_model,
+            }
+            if "usage" in data:
+                resp_payload["usage"] = data["usage"]
 
-            if "embeddings" in data:
-                for item in data["embeddings"]:
+            items = data.get("data")
+            if items is None and "embeddings" in data:
+                items = data["embeddings"]
+
+            for idx, item in enumerate(items or []):
+                if isinstance(item, dict):
                     item.setdefault("object", "embedding")
+                    item.setdefault("index", idx)
                     resp_payload["data"].append(item)
 
             return web.json_response(resp_payload)
@@ -279,9 +455,9 @@ class CopilotLocalServer:
 
 @register(
     "astrbot_plugin_github_copilot",
-    "YourName",
-    "通过在本地启动微型Web转化API接入GitHub Copilot，原生兼容支持大模型流式、函数调用以及多模态。",
-    "1.0.0",
+    "Mr. Tim",
+    "通过在本地启动微型Web转化API接入GitHub Copilot，支持对话、Responses、Decision决策、嵌入向量与多模态。",
+    "1.2.0",
 )
 class GithubCopilotPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -292,12 +468,16 @@ class GithubCopilotPlugin(Star):
         self.session_token = None
         self.token_expires_at = 0
         self.last_token_info = {}
+        self.api_base = DEFAULT_COPILOT_API_BASE
 
         self.server = None
 
+    def get_api_base(self) -> str:
+        return self.api_base or DEFAULT_COPILOT_API_BASE
+
     async def initialize(self):
         """Plugin init: start local API Server"""
-        self.session = aiohttp.ClientSession()
+        self.session = aiohttp.ClientSession(trust_env=True)
         host = self.config.get("api_host", "127.0.0.1")
         port = self.config.get("api_port", 8089)
         key = self.config.get("api_key", "sk-copilot")
@@ -317,19 +497,20 @@ class GithubCopilotPlugin(Star):
             if ghu_token.startswith("gho_")
             else f"Bearer {ghu_token}",
             "Accept": "application/json",
-            "User-Agent": "GitHubCopilotChat/0.35.0",
-            "Editor-Version": "vscode/1.107.0",
-            "Editor-Plugin-Version": "copilot-chat/0.35.0",
+            "X-GitHub-Api-Version": COPILOT_TOKEN_API_VERSION,
+            "User-Agent": USER_AGENT,
+            "Editor-Version": EDITOR_VERSION,
+            "Editor-Plugin-Version": EDITOR_PLUGIN_VERSION,
             "Copilot-Integration-Id": "vscode-chat",
         }
         async with self.session.get(
             "https://api.github.com/copilot_internal/v2/token", headers=headers
         ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return True, data
-                else:
-                    return False, f"HTTP {resp.status}: {await resp.text()}"
+            if resp.status == 200:
+                data = await resp.json()
+                return True, data
+            else:
+                return False, f"HTTP {resp.status}: {await resp.text()}"
 
     async def get_session_token(self):
         if self.session_token and time.time() < self.token_expires_at:
@@ -347,6 +528,9 @@ class GithubCopilotPlugin(Star):
             # 提前 5 分钟刷新
             self.token_expires_at = result.get("expires_at", time.time() + 1800) - 300
             self.last_token_info = result
+            endpoints = result.get("endpoints")
+            if isinstance(endpoints, dict) and endpoints.get("api"):
+                self.api_base = str(endpoints["api"]).rstrip("/")
             return self.session_token
         else:
             raise Exception(f"未能获取 Copilot 内部 Token: {result}")
@@ -382,16 +566,16 @@ class GithubCopilotPlugin(Star):
         except Exception as e:
             yield event.plain_result(f"❌ 授权中发生错误: {str(e)}")
 
-
     async def _fetch_user_quota(self, ghu_token: str):
         headers_user = {
             "Authorization": f"token {ghu_token}"
             if ghu_token.startswith("gho_")
             else f"Bearer {ghu_token}",
             "Accept": "application/json",
-            "User-Agent": "GitHubCopilotChat/0.35.0",
-            "Editor-Version": "vscode/1.107.0",
-            "Editor-Plugin-Version": "copilot-chat/0.35.0",
+            "X-GitHub-Api-Version": COPILOT_TOKEN_API_VERSION,
+            "User-Agent": USER_AGENT,
+            "Editor-Version": EDITOR_VERSION,
+            "Editor-Plugin-Version": EDITOR_PLUGIN_VERSION,
         }
 
         user_info = {"user": "Unknown", "sku": "Unknown", "chat_enabled": False}
@@ -426,8 +610,12 @@ class GithubCopilotPlugin(Star):
                             q_data.get("entitlement", 0),
                             q_data.get("remaining", 0),
                         )
+                        extra = ""
+                        if q_data.get("token_based_billing"):
+                            credits_used = q_data.get("credits_used", 0)
+                            extra = f" | 按Token计费(已用 Credits: {credits_used})"
                         limits_info.append(
-                            f"{label}: {total - remaining} / {total} (剩余 {remaining})"
+                            f"{label}: {total - remaining} / {total} (剩余 {remaining}){extra}"
                         )
 
                 if reset_date := user_data.get("quota_reset_date"):
@@ -448,14 +636,21 @@ class GithubCopilotPlugin(Star):
             )
 
             if not limits_info:
+                endpoints = result.get("endpoints")
+                api_base = (
+                    str(endpoints["api"]).rstrip("/")
+                    if isinstance(endpoints, dict) and endpoints.get("api")
+                    else DEFAULT_COPILOT_API_BASE
+                )
                 headers_models = {
                     "Authorization": f"Bearer {result.get('token')}",
-                    "User-Agent": "GitHubCopilotChat/0.35.0",
-                    "Editor-Version": "vscode/1.107.0",
-                    "Editor-Plugin-Version": "copilot-chat/0.35.0",
+                    "User-Agent": USER_AGENT,
+                    "Editor-Version": EDITOR_VERSION,
+                    "Editor-Plugin-Version": EDITOR_PLUGIN_VERSION,
+                    "X-GitHub-Api-Version": COPILOT_API_VERSION,
                 }
                 async with self.session.get(
-                    "https://api.githubcopilot.com/models", headers=headers_models
+                    f"{api_base}/models", headers=headers_models
                 ) as models_resp:
                     hw = lambda k: models_resp.headers.get(k)
                     for label, kind in [

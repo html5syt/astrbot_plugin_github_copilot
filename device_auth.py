@@ -3,7 +3,7 @@ import asyncio
 from typing import Dict
 
 CLIENT_ID = "Iv1.b507a08c87ecfe98"
-USER_AGENT = "GitHubCopilotChat/0.35.0"
+USER_AGENT = "GitHubCopilotChat/0.41.2"
 
 async def get_device_code(session: aiohttp.ClientSession) -> Dict:
     url = "https://github.com/login/device/code"
